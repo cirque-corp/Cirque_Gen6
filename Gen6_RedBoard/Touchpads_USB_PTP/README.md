@@ -138,15 +138,36 @@ G	-	Print Report Descriptor
 
 i	-	Print USB Bridge Status (all touchpads)
 h, H, ?	-	Print this Table
-d	-	Turn on Data Printing
-D	-	Turn off Data Printing (default)
+d	-	Turn on Data Printing (default)
+D	-	Turn off Data Printing
+e	-	Turn on Event Printing (default)
+E	-	Turn off Event Printing
+z	-	Turn on decode failure diagnostics (default)
+Z	-	Turn off decode failure diagnostics
+x	-	Turn on raw HID packet dump
+X	-	Turn off raw HID packet dump
 v	-	Turn on PC Request Printing (default)
 V	-	Turn off PC Request Printing
 ```
 
 Commands work with or without a line ending selected in the Serial Monitor.
 
-Data Printing shows each forwarded report as hex bytes. PC Request Printing shows each report
+The serial monitor must assert DTR to see report data and PC requests. A Teensy only treats the
+serial monitor as connected while DTR is on, and this sketch only prints report data and PC
+requests then, so that printing never slows down forwarding when no serial monitor is reading.
+Command replies are printed either way. The Arduino IDE Serial Monitor and most terminal
+programs turn DTR on by default; some leave it off, and in some it is a flow control setting
+(DTR/DSR). If commands work but no report data appears, turn on DTR in the serial monitor's
+settings and reconnect. While DTR is off, the sketch also prints a note about this when you
+touch a touchpad or send a command, at most once every 10 seconds.
+
+Data Printing, Event Printing, the raw HID packet dump and the decode failure diagnostics work
+the same way, and have the same defaults, as in the Touchpads_Embedded and Touchpads_USB_Mouse
+projects: each report forwarded to the PC is also decoded and printed in human-readable form
+(for PTP reports, one line per frame plus one line per finger), and button and key presses and
+releases are printed as events. Turn on the raw HID packet dump ('x') to also see each report as
+hex bytes. Nothing is printed while the Serial Monitor is closed, and a report is printed only
+after it has been sent to the PC. PC Request Printing shows each report
 request from the PC (for example the Input Mode change when the touchpad driver loads), which is
 useful when checking how the PC sets up the touchpads.
 

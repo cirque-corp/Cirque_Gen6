@@ -16,8 +16,10 @@
 #include "API_C3.h"         /** < Provides API calls to interact with API_C3 firmware */
 #include "API_Hardware.h"
 #include "API_HostBus.h"    /** < Provides I2C connection to module */
+#include "HID_Reports.h"
 #include "I2C.h"
 #include "usb_ptp.h"        /** < USB touchpad interfaces */
+#include <string.h>
 
 // The kit uses a Teensy 4.0 as the host, with two touchpad connectors. Every API_C3_, HB_ and
 // usb_ptp_ function takes an I2C channel parameter that selects the touchpad:
@@ -34,9 +36,17 @@
 #define ALL_TOUCHPADS               0xFF  // command target: every connected touchpad
 #define INVALID_TOUCHPAD            0xFE  // command target: a number that is not 1 or 2
 #define INPUT_BUFFER_SIZE           (USB_PTP_MAX_INPUT_REPORT + 2)  // + 2-byte I2C-HID length
+#define DTR_WARNING_INTERVAL_MS     10000 // how often the "DTR is off" note may repeat
 
-bool dataPrint_mode_g = false;    /** < toggle for printing forwarded input reports > */
+// Serial Monitor output for the input reports forwarded to the PC. These are the same options,
+// with the same defaults, as in the Touchpads_Embedded and Touchpads_USB_Mouse projects.
+bool dataPrint_mode_g = true;     /** < toggle for printing decoded report data > */
+bool eventPrint_mode_g = true;    /** < toggle for printing button and key events > */
+bool rawDump_mode_g = false;      /** < toggle for printing raw HID packet bytes > */
+bool decodeDebug_mode_g = true;   /** < toggle for detailed decode failure diagnostics > */
 bool requestLog_mode_g = true;    /** < toggle for printing the PC's report requests > */
+
+uint32_t decodeFailCount_g[USB_PTP_MAX_TOUCHPADS] = {0, 0};
 
 typedef enum
 {
@@ -63,6 +73,33 @@ static uint8_t requestData_g[USB_PTP_MAX_CONTROL_REPORT];
 
 static const uint8_t drMask_g[NUM_TOUCHPADS] = { DR0_MASK, DR1_MASK };
 
+typedef struct
+{
+  bool pending;
+  uint16_t timeStamp;
+  uint8_t contactCount;
+  uint8_t buttons;
+  uint8_t packetCount;
+  uint8_t maxSlotsPerPacket;
+  PtpContact_t contacts[PTP_MAX_CONTACTS];
+  bool contactReady[PTP_MAX_CONTACTS];
+} PtpPrintFrame_t;
+
+static PtpPrintFrame_t ptpPrintFrame_g[NUM_TOUCHPADS];
+static void clearPtpPrintFrame(PtpPrintFrame_t *frame);
+static uint8_t countActivePtpContacts(const PtpPrintFrame_t *frame);
+static void printAndClearPtpFrame(uint8_t i2c_channel, PtpPrintFrame_t *frame);
+
+/** @ingroup prevReports
+    These reports store the state of the most recent reports by type, for each touchpad.
+    Determining if an event occurred requires information about the previous state.
+*/
+HID_report_t prevMouseReport_g[NUM_TOUCHPADS];     /**< Most recent past Mouse report */
+HID_report_t prevPtpReport_g[NUM_TOUCHPADS];       /**< Most recent past PTP report */
+HID_report_t prevKeyboardReport_g[NUM_TOUCHPADS];  /**< Most recent past Keyboard report */
+
+void printDecodeFailureDebug(uint8_t i2c_channel, const uint8_t* packet, uint8_t dr_status);
+
 void setup()
 {
   Serial.begin(115200);
@@ -87,6 +124,7 @@ void setup()
     if (touchpad->status == TOUCHPAD_OK)
     {
       usb_ptp_set_report_descriptor(i2c_channel, touchpad->reportDescriptor, touchpad->hidDescriptor.wReportDescLength);
+      initialize_saved_reports(i2c_channel); //initialize state for determining touch events
     }
   }
   usb_ptp_attach();
@@ -112,7 +150,7 @@ void loop()
   {
     if ((touchpad_g[i2c_channel].status == TOUCHPAD_OK) && (dr_status & drMask_g[i2c_channel]))
     {
-      forwardInputReport(i2c_channel);
+      forwardInputReport(i2c_channel, dr_status);
     }
   }
   serviceHostRequest();
@@ -120,6 +158,7 @@ void loop()
   /* Handle incoming messages from user on serial */
   if (Serial.available())
   {
+    warnIfNoDtr();
     char rxChar = Serial.read();
     if (rxChar != '\r' && rxChar != '\n' && rxChar != ' ')
     {
@@ -234,10 +273,11 @@ void waitForResetResponse(uint8_t i2c_channel)
 /******** Forwarding between the touchpads and USB ***********/
 
 /** Reads one report from a touchpad and sends it to the PC without changing it. */
-void forwardInputReport(uint8_t i2c_channel)
+void forwardInputReport(uint8_t i2c_channel, uint8_t dr_status)
 {
   Touchpad_t *touchpad = &touchpad_g[i2c_channel];
   uint8_t packet[INPUT_BUFFER_SIZE];
+  memset(packet, 0, sizeof(packet));
   HB_readReport(i2c_channel, packet, touchpad->inputReadLength);
 
   uint16_t length = packet[0] | (packet[1] << 8);  // includes the 2 length bytes
@@ -262,10 +302,48 @@ void forwardInputReport(uint8_t i2c_channel)
     touchpad->reportsDropped++; // the PC hasn't configured the device yet, or isn't reading
   }
 
-  if (dataPrint_mode_g && Serial)
+  // The report has already gone to the PC, so printing it doesn't delay the PC.
+  // Nothing is printed (or decoded) while the Serial Monitor is closed.
+  if (Serial)
+  {
+    printInputReport(i2c_channel, packet, length, dr_status);
+  }
+  else
+  {
+    warnIfNoDtr();
+  }
+}
+
+/** Prints one input report (packet still has its 2-byte I2C-HID length at the start) using the
+    same print options as the Touchpads_Embedded and Touchpads_USB_Mouse projects. */
+void printInputReport(uint8_t i2c_channel, uint8_t *packet, uint16_t packetLength, uint8_t dr_status)
+{
+  if (rawDump_mode_g)
+  {
+    printRawHidPacket(i2c_channel, packet, packetLength);
+  }
+
+  HID_report_t report;
+  if (!HID_decodeReport(packet, &report))
   {
     printTouchpadPrefix(i2c_channel);
-    printBytes(F("Input "), report, reportLength);
+    Serial.println(F("Decode failed"));
+    decodeFailCount_g[i2c_channel]++;
+    if (decodeDebug_mode_g)
+    {
+      printDecodeFailureDebug(i2c_channel, packet, dr_status);
+    }
+    return;
+  }
+
+  /* Interpret report from module */
+  if (eventPrint_mode_g)
+  {
+    printEvent(i2c_channel, &report);
+  }
+  if (dataPrint_mode_g)
+  {
+    printDataReport(i2c_channel, &report);
   }
 }
 
@@ -343,6 +421,38 @@ const __FlashStringHelper *reportTypeName(uint8_t reportType)
 
 /******** Serial commands ***********/
 
+/** Touch data and PC requests are only printed while the serial monitor asserts DTR (that is
+    what `if (Serial)` checks on a Teensy), so that printing never slows down forwarding when no
+    serial monitor is reading. Some serial monitors leave DTR off by default: they can send
+    commands and see the replies, but no touch data. This prints a note about that, at most once
+    every DTR_WARNING_INTERVAL_MS, when a command or touch report arrives while DTR is off. */
+void warnIfNoDtr(void)
+{
+  static bool shownBefore = false;
+  static uint32_t lastShownMs = 0;
+  if (Serial)
+  {
+    shownBefore = false;  // DTR is on: the next time it is off, say so straight away
+    return;
+  }
+  if (shownBefore && (millis() - lastShownMs) < DTR_WARNING_INTERVAL_MS)
+  {
+    return;
+  }
+  // With no serial monitor open, nothing reads the USB serial port, so its transmit buffers
+  // fill up and the next write would wait for them. Only print while there is room, so the
+  // note never delays forwarding.
+  if (Serial.availableForWrite() == 0)
+  {
+    return;
+  }
+  shownBefore = true;
+  lastShownMs = millis();
+  Serial.println(F("Note: the serial monitor is not asserting DTR, so touch data and PC requests are"));
+  Serial.println(F("not printed. Turn on DTR in the serial monitor's settings (in some it is a flow"));
+  Serial.println(F("control setting, such as DTR/DSR), then reconnect if needed."));
+}
+
 /** Reads the optional touchpad number ('1' or '2') that may follow a touchpad command letter.
     Returns the I2C channel of that touchpad, ALL_TOUCHPADS if no number follows, or
     INVALID_TOUCHPAD for any other digit. Waits briefly, because the number may arrive a moment
@@ -377,14 +487,45 @@ void processSerialCommand(char rxChar)
         printBridgeStatus(true);
         return;
 
+    //Print modes
     case 'd':
-        Serial.println(F("Data Printing Enabled"));
+        Serial.println(F("Data Printing turned on"));
         dataPrint_mode_g = true;
         return;
 
     case 'D':
-        Serial.println(F("Data Printing Disabled"));
+        Serial.println(F("Data Printing turned off"));
         dataPrint_mode_g = false;
+        return;
+
+    case 'e':
+        Serial.println(F("Event Printing turned on"));
+        eventPrint_mode_g = true;
+        return;
+
+    case 'E':
+        Serial.println(F("Event Printing turned off"));
+        eventPrint_mode_g = false;
+        return;
+
+    case 'x':
+        Serial.println(F("Raw HID packet dump turned on"));
+        rawDump_mode_g = true;
+        return;
+
+    case 'X':
+        Serial.println(F("Raw HID packet dump turned off"));
+        rawDump_mode_g = false;
+        return;
+
+    case 'z':
+        Serial.println(F("Decode debug diagnostics turned on"));
+        decodeDebug_mode_g = true;
+        return;
+
+    case 'Z':
+        Serial.println(F("Decode debug diagnostics turned off"));
+        decodeDebug_mode_g = false;
         return;
 
     case 'v':
@@ -547,8 +688,14 @@ void printHelpTable(void)
   Serial.println();
   Serial.println(F("i\t-\tPrint USB Bridge Status (all touchpads)"));
   Serial.println(F("h, H, ?\t-\tPrint this Table"));
-  Serial.println(F("d\t-\tTurn on Data Printing"));
-  Serial.println(F("D\t-\tTurn off Data Printing (default)"));
+  Serial.println(F("d\t-\tTurn on Data Printing (default)"));
+  Serial.println(F("D\t-\tTurn off Data Printing"));
+  Serial.println(F("e\t-\tTurn on Event Printing (default)"));
+  Serial.println(F("E\t-\tTurn off Event Printing"));
+  Serial.println(F("z\t-\tTurn on decode failure diagnostics (default)"));
+  Serial.println(F("Z\t-\tTurn off decode failure diagnostics"));
+  Serial.println(F("x\t-\tTurn on raw HID packet dump"));
+  Serial.println(F("X\t-\tTurn off raw HID packet dump"));
   Serial.println(F("v\t-\tTurn on PC Request Printing (default)"));
   Serial.println(F("V\t-\tTurn off PC Request Printing"));
 }
@@ -688,3 +835,584 @@ void printBytes(const __FlashStringHelper *label, const uint8_t *bytes, uint16_t
   }
   Serial.println();
 }
+
+/******** Decoded report printing (shared with Touchpads_Embedded and Touchpads_USB_Mouse) ***********/
+
+void printRawHidPacket(uint8_t i2c_channel, const uint8_t* packet, uint16_t packetLength)
+{
+  char strBuf[60];
+  printTouchpadPrefix(i2c_channel);
+  sprintf(strBuf, "RAW[%u]:", packetLength);
+  Serial.println(strBuf);
+
+  for(uint16_t i = 0; i < packetLength; i++)
+  {
+    if((i % 16) == 0)
+    {
+      sprintf(strBuf, "  %02u:", i);
+      Serial.print(strBuf);
+    }
+
+    sprintf(strBuf, " %02X", packet[i]);
+    Serial.print(strBuf);
+
+    if(((i % 16) == 15) || (i == (packetLength - 1)))
+    {
+      Serial.println();
+    }
+  }
+}
+
+void printDecodeFailureDebug(uint8_t i2c_channel, const uint8_t* packet, uint8_t dr_status)
+{
+  uint16_t packetLength = ((uint16_t)packet[1] << 8) | packet[0];
+  uint8_t reportId = packet[2];
+  uint8_t touchpad = i2c_channel + 1;
+
+  Serial.printf("[TP%u] Decode failure #%lu\n", touchpad, (unsigned long)decodeFailCount_g[i2c_channel]);
+  Serial.printf("[TP%u] DR status at read: %u\n", touchpad, dr_status);
+  Serial.printf("[TP%u] Packet length from header: %u (max expected %u)\n", touchpad, packetLength, PROJECT_MAX_PACKET_SIZE);
+  Serial.printf("[TP%u] Report ID from header: 0x%02X\n", touchpad, reportId);
+
+  if(packetLength == 0 || packetLength > PROJECT_MAX_PACKET_SIZE)
+  {
+    Serial.printf("[TP%u] Possible cause: invalid report length in packet header\n", touchpad);
+  }
+  if((reportId != PTP_REPORT_ID) && (reportId != MOUSE_REPORT_ID) && (reportId != KEY_REPORT_ID))
+  {
+    Serial.printf("[TP%u] Possible cause: unexpected report ID (not PTP/MOUSE/KEYBOARD)\n", touchpad);
+  }
+
+  Serial.printf("[TP%u] First 12 packet bytes:\n", touchpad);
+  for(uint8_t i = 0; i < 12 && i < PROJECT_MAX_PACKET_SIZE; i++)
+  {
+    Serial.printf("%02X ", packet[i]);
+  }
+  Serial.println();
+}
+
+/** Prints the information stored in a HID_report_t struct to serial */
+void printDataReport(uint8_t i2c_channel, HID_report_t * report)
+{
+  //Use reportID to determine how to decode the report
+  switch(report->reportID)
+  {
+    case MOUSE_REPORT_ID:
+        printMouseReport(i2c_channel, report);
+        break;
+    case PTP_REPORT_ID:
+        printPtpReport(i2c_channel, report);
+        break;
+    case KEY_REPORT_ID:
+        printKeyboardReport(i2c_channel, report);
+        break;
+    default:
+        printTouchpadPrefix(i2c_channel);
+        Serial.println(F("Error: Unknown Report ID"));
+  }
+}
+
+/**************************************************************/
+/*********** KEYBOARD MODIFIER AND KEYCODE HELPERS ************/
+
+/** Prints modifier key names based on modifier byte */
+void printModifierNames(uint8_t modifiers)
+{
+  bool anyModifier = false;
+
+  if (modifiers & 0x01) { Serial.print(F("L_CTRL(0x01) ")); anyModifier = true; }
+  if (modifiers & 0x02) { Serial.print(F("L_SHIFT(0x02) ")); anyModifier = true; }
+  if (modifiers & 0x04) { Serial.print(F("L_ALT(0x04) ")); anyModifier = true; }
+  if (modifiers & 0x08) { Serial.print(F("L_GUI(0x08) ")); anyModifier = true; }
+  if (modifiers & 0x10) { Serial.print(F("R_CTRL(0x10) ")); anyModifier = true; }
+  if (modifiers & 0x20) { Serial.print(F("R_SHIFT(0x20) ")); anyModifier = true; }
+  if (modifiers & 0x40) { Serial.print(F("R_ALT(0x40) ")); anyModifier = true; }
+  if (modifiers & 0x80) { Serial.print(F("R_GUI(0x80) ")); anyModifier = true; }
+
+  if (!anyModifier) { Serial.print(F("NONE(0x00) ")); }
+}
+
+/** Prints keycode name based on USB HID keycode */
+void printKeycodeName(uint8_t keycode)
+{
+  char strBuf[30];
+
+  // Alphanumeric keys (0x04-0x1D = A-Z, 0x1E-0x27 = 1-0)
+  if (keycode >= 0x04 && keycode <= 0x1D) {
+    sprintf(strBuf, "%c(0x%02X)", (keycode == 0x04 ? 'A' : 'A' + (keycode - 0x04)), keycode);
+    Serial.print(strBuf);
+  }
+  else if (keycode >= 0x1E && keycode <= 0x27) {
+    uint8_t num = (keycode == 0x27 ? 0 : 1 + (keycode - 0x1E));
+    sprintf(strBuf, "%d(0x%02X)", num, keycode);
+    Serial.print(strBuf);
+  }
+  // Special keys
+  else {
+    const char* name = "";
+    switch(keycode) {
+      case 0x28: name = "ENTER"; break;
+      case 0x29: name = "ESC"; break;
+      case 0x2A: name = "BACKSPACE"; break;
+      case 0x2B: name = "TAB"; break;
+      case 0x2C: name = "SPACE"; break;
+      case 0x2D: name = "MINUS"; break;
+      case 0x2E: name = "EQUALS"; break;
+      case 0x2F: name = "L_BRACKET"; break;
+      case 0x30: name = "R_BRACKET"; break;
+      case 0x31: name = "BACKSLASH"; break;
+      case 0x33: name = "SEMICOLON"; break;
+      case 0x34: name = "APOSTROPHE"; break;
+      case 0x35: name = "BACKTICK"; break;
+      case 0x36: name = "COMMA"; break;
+      case 0x37: name = "PERIOD"; break;
+      case 0x38: name = "SLASH"; break;
+      case 0x39: name = "CAPS_LOCK"; break;
+      case 0x3A: name = "F1"; break;
+      case 0x3B: name = "F2"; break;
+      case 0x3C: name = "F3"; break;
+      case 0x3D: name = "F4"; break;
+      case 0x3E: name = "F5"; break;
+      case 0x3F: name = "F6"; break;
+      case 0x40: name = "F7"; break;
+      case 0x41: name = "F8"; break;
+      case 0x42: name = "F9"; break;
+      case 0x43: name = "F10"; break;
+      case 0x44: name = "F11"; break;
+      case 0x45: name = "F12"; break;
+      case 0x46: name = "PRINT_SCREEN"; break;
+      case 0x47: name = "SCROLL_LOCK"; break;
+      case 0x48: name = "PAUSE"; break;
+      case 0x49: name = "INSERT"; break;
+      case 0x4A: name = "HOME"; break;
+      case 0x4B: name = "PAGE_UP"; break;
+      case 0x4C: name = "DELETE"; break;
+      case 0x4D: name = "END"; break;
+      case 0x4E: name = "PAGE_DOWN"; break;
+      case 0x4F: name = "RIGHT"; break;
+      case 0x50: name = "LEFT"; break;
+      case 0x51: name = "DOWN"; break;
+      case 0x52: name = "UP"; break;
+      case 0x53: name = "NUM_LOCK"; break;
+      case 0x54: name = "KP_DIVIDE"; break;
+      case 0x55: name = "KP_MULTIPLY"; break;
+      case 0x56: name = "KP_MINUS"; break;
+      case 0x57: name = "KP_PLUS"; break;
+      case 0x58: name = "KP_ENTER"; break;
+      case 0x59: name = "KP_1"; break;
+      case 0x5A: name = "KP_2"; break;
+      case 0x5B: name = "KP_3"; break;
+      case 0x5C: name = "KP_4"; break;
+      case 0x5D: name = "KP_5"; break;
+      case 0x5E: name = "KP_6"; break;
+      case 0x5F: name = "KP_7"; break;
+      case 0x60: name = "KP_8"; break;
+      case 0x61: name = "KP_9"; break;
+      case 0x62: name = "KP_0"; break;
+      case 0x63: name = "KP_PERIOD"; break;
+      default: sprintf(strBuf, "UNKNOWN(0x%02X)", keycode); Serial.print(strBuf); return;
+    }
+    sprintf(strBuf, "%s(0x%02X)", name, keycode);
+    Serial.print(strBuf);
+  }
+}
+
+/** Prints the information stored in a mouse report to serial */
+void printMouseReport(uint8_t i2c_channel, HID_report_t* report)
+{
+  char strBuf[50];
+  uint8_t buttons = report->mouse.buttons;
+  printTouchpadPrefix(i2c_channel);
+  sprintf(strBuf,"ReportID: 0x%02X",report->reportID);
+  Serial.print(strBuf);
+  sprintf(strBuf,", Buttons: %c%c%c",((buttons & 1)?'L':'_'),((buttons & 4)?'C':'_'),((buttons & 2)?'R':'_'));
+  Serial.print(strBuf);
+  sprintf(strBuf,", X_Delta: %4d",report->mouse.xDelta);
+  Serial.print(strBuf);
+  sprintf(strBuf,", Y_Delta: %4d",report->mouse.yDelta);
+  Serial.print(strBuf);
+  sprintf(strBuf,", Scroll Delta: %2d",report->mouse.scrollDelta);
+  Serial.print(strBuf);
+  if (report->reportLength >= 8)
+  {
+    sprintf(strBuf,", Pan Delta: %3d",report->mouse.panDelta);
+    Serial.print(strBuf);
+  }
+  Serial.println();
+}
+
+/** Prints the information stored in a keyboard report to serial */
+void printKeyboardReport(uint8_t i2c_channel, HID_report_t* report)
+{
+  char strBuf[50];
+  printTouchpadPrefix(i2c_channel);
+  sprintf(strBuf,"ReportID: 0x%02X",report->reportID);
+  Serial.print(strBuf);
+  Serial.print(F(", Modifiers: "));
+  printModifierNames(report->keyboard.modifier1);
+  Serial.print(F(", Keycodes:"));
+  for (uint8_t i = 0; i < 6; i++)
+  {
+    if(report->keyboard.keycode[i] != 0)
+    {
+      Serial.print(F(" "));
+      printKeycodeName(report->keyboard.keycode[i]);
+    }
+  }
+  Serial.println();
+}
+
+static void clearPtpPrintFrame(PtpPrintFrame_t *frame)
+{
+  frame->pending = false;
+  frame->timeStamp = 0;
+  frame->contactCount = 0;
+  frame->buttons = 0;
+  frame->packetCount = 0;
+  frame->maxSlotsPerPacket = 0;
+  for (uint8_t i = 0; i < PTP_MAX_CONTACTS; i++)
+  {
+    frame->contacts[i].contactID = i;
+    frame->contacts[i].confidence = 0;
+    frame->contacts[i].tip = 0;
+    frame->contacts[i].x = 0;
+    frame->contacts[i].y = 0;
+    frame->contactReady[i] = false;
+  }
+}
+
+static uint8_t countActivePtpContacts(const PtpPrintFrame_t *frame)
+{
+  uint8_t activeContacts = 0;
+  for (uint8_t i = 0; i < PTP_MAX_CONTACTS; i++)
+  {
+    if (frame->contactReady[i] && frame->contacts[i].tip)
+    {
+      activeContacts++;
+    }
+  }
+  return activeContacts;
+}
+
+static void printAndClearPtpFrame(uint8_t i2c_channel, PtpPrintFrame_t *frame)
+{
+  char strBuf[50];
+  bool printedAnyContact = false;
+
+  printTouchpadPrefix(i2c_channel);
+  sprintf(strBuf, "ReportID: 0x%02X", PTP_REPORT_ID);
+  Serial.print(strBuf);
+  sprintf(strBuf, ", Time: %5d", frame->timeStamp);
+  Serial.print(strBuf);
+  sprintf(strBuf, ", Buttons: %d", frame->buttons);
+  Serial.print(strBuf);
+  sprintf(strBuf, ", Contact Count: %d", frame->contactCount);
+  Serial.print(strBuf);
+  Serial.println();
+
+  for (uint8_t i = 0; i < PTP_MAX_CONTACTS; i++)
+  {
+    if (frame->contactReady[i] && frame->contacts[i].tip)
+    {
+      printedAnyContact = true;
+      sprintf(strBuf, "  Contact[%d]", i);
+      Serial.print(strBuf);
+      sprintf(strBuf, ": ID=%d", frame->contacts[i].contactID);
+      Serial.print(strBuf);
+      sprintf(strBuf, ", Tip=%d", frame->contacts[i].tip);
+      Serial.print(strBuf);
+      sprintf(strBuf, ", Confidence=%d", frame->contacts[i].confidence);
+      Serial.print(strBuf);
+      sprintf(strBuf, ", X=%4d", frame->contacts[i].x);
+      Serial.print(strBuf);
+      sprintf(strBuf, ", Y=%4d", frame->contacts[i].y);
+      Serial.print(strBuf);
+      Serial.println();
+    }
+  }
+
+  if (!printedAnyContact)
+  {
+    Serial.println(F("  No active contacts in frame"));
+  }
+
+  clearPtpPrintFrame(frame);
+}
+
+/** Collects the PTP reports that make up one frame (one time stamp) and prints the frame
+    once all of its contacts have arrived. */
+void printPtpReport(uint8_t i2c_channel, HID_report_t * report)
+{
+  if (i2c_channel >= NUM_TOUCHPADS)
+  {
+    return;
+  }
+
+  PtpPrintFrame_t *frame = &ptpPrintFrame_g[i2c_channel];
+  if (!frame->pending)
+  {
+    clearPtpPrintFrame(frame);
+    frame->pending = true;
+    frame->timeStamp = report->ptp.timeStamp;
+  }
+  else if (report->ptp.timeStamp != frame->timeStamp)
+  {
+    printAndClearPtpFrame(i2c_channel, frame);
+    frame->pending = true;
+    frame->timeStamp = report->ptp.timeStamp;
+  }
+
+  frame->packetCount++;
+  frame->buttons |= report->ptp.buttons;
+  if (report->ptp.contactCount > frame->contactCount)
+  {
+    frame->contactCount = report->ptp.contactCount;
+  }
+  if (report->ptp.decodedContactSlots > frame->maxSlotsPerPacket)
+  {
+    frame->maxSlotsPerPacket = report->ptp.decodedContactSlots;
+  }
+
+  for (uint8_t i = 0; i < report->ptp.decodedContactSlots; i++)
+  {
+    PtpContact_t *contact = &report->ptp.contacts[i];
+    bool hasContactData = (contact->confidence != 0) || (contact->tip != 0) || (contact->x != 0) || (contact->y != 0);
+    if (!hasContactData)
+    {
+      continue;
+    }
+
+    int8_t index = -1;
+    for (uint8_t slot = 0; slot < PTP_MAX_CONTACTS; slot++)
+    {
+      if (frame->contactReady[slot] && (frame->contacts[slot].contactID == contact->contactID))
+      {
+        index = (int8_t)slot;
+        break;
+      }
+    }
+
+    if (index < 0)
+    {
+      for (uint8_t slot = 0; slot < PTP_MAX_CONTACTS; slot++)
+      {
+        if (!frame->contactReady[slot])
+        {
+          index = (int8_t)slot;
+          break;
+        }
+      }
+    }
+
+    if (index >= 0)
+    {
+      frame->contacts[index] = *contact;
+      frame->contactReady[index] = true;
+    }
+  }
+
+  uint8_t activeContacts = countActivePtpContacts(frame);
+  bool frameComplete = false;
+
+  if (frame->contactCount == 0)
+  {
+    frameComplete = true;
+  }
+  else if (activeContacts >= frame->contactCount)
+  {
+    frameComplete = true;
+  }
+  else if (frame->maxSlotsPerPacket > 0)
+  {
+    uint8_t expectedPackets = (frame->contactCount + frame->maxSlotsPerPacket - 1) / frame->maxSlotsPerPacket;
+    if ((expectedPackets > 1) && (frame->packetCount >= expectedPackets))
+    {
+      frameComplete = true;
+    }
+  }
+
+  if (frameComplete)
+  {
+    printAndClearPtpFrame(i2c_channel, frame);
+  }
+}
+
+/**************************************************************/
+/*************** FUNCTIONS FOR PRINTING EVENTS ****************/
+
+/** Prints all the events that correspond to cur_report.
+    Determines which printing function to use from the reportID */
+void printEvent(uint8_t i2c_channel, HID_report_t* cur_report)
+{
+  switch( cur_report->reportID)
+  {
+    case MOUSE_REPORT_ID:
+      printMouseReportEvents(i2c_channel, cur_report, &prevMouseReport_g[i2c_channel]);
+      prevMouseReport_g[i2c_channel] = *cur_report;
+      break;
+    case PTP_REPORT_ID:
+      printPtpReportEvents(i2c_channel, cur_report, &prevPtpReport_g[i2c_channel]);
+      prevPtpReport_g[i2c_channel] = *cur_report;
+      break;
+    case KEY_REPORT_ID:
+      printKeyboardReportEvents(i2c_channel, cur_report, &prevKeyboardReport_g[i2c_channel]);
+      prevKeyboardReport_g[i2c_channel] = *cur_report;
+      break;
+    default:
+      printTouchpadPrefix(i2c_channel);
+      Serial.println(F("NOT VALID REPORT FOR EVENTS"));
+      break;
+  }
+}
+
+/** Prints all Mouse events.
+    cur_report and prev_report should both be Mouse reports (relative mode)
+    Mouse events are button presses/releases.*/
+void printMouseReportEvents(uint8_t i2c_channel, HID_report_t* cur_report, HID_report_t* prev_report)
+{
+    if(prev_report->reportID == MOUSE_REPORT_ID)
+    {
+        printButtonEvents(i2c_channel, cur_report, prev_report);
+    }
+}
+
+void printPtpReportEvents(uint8_t i2c_channel, HID_report_t * cur_report, HID_report_t * prev_report)
+{
+    if(prev_report->reportID == PTP_REPORT_ID)
+    {
+        printButtonEvents(i2c_channel, cur_report, prev_report);
+    }
+}
+
+void printKeyboardReportEvents(uint8_t i2c_channel, HID_report_t * cur_report, HID_report_t * prev_report)
+{
+    if(prev_report->reportID != KEY_REPORT_ID)
+    {
+        // No previous keyboard state to compare against
+        return;
+    }
+
+    // Check for modifier changes
+    if (cur_report->keyboard.modifier1 != prev_report->keyboard.modifier1 ||
+        cur_report->keyboard.modifier2 != prev_report->keyboard.modifier2)
+    {
+        printTouchpadPrefix(i2c_channel);
+        Serial.print(F("  Modifier change: "));
+        printModifierNames(cur_report->keyboard.modifier1);
+        Serial.print(F("(was "));
+        printModifierNames(prev_report->keyboard.modifier1);
+        Serial.println(F(")"));
+    }
+
+    // Check for new key presses
+    for (uint8_t i = 0; i < 6; i++)
+    {
+        if (cur_report->keyboard.keycode[i] != 0)
+        {
+            bool foundInPrevious = false;
+            for (uint8_t j = 0; j < 6; j++)
+            {
+                if (cur_report->keyboard.keycode[i] == prev_report->keyboard.keycode[j])
+                {
+                    foundInPrevious = true;
+                    break;
+                }
+            }
+            if (!foundInPrevious)
+            {
+                printTouchpadPrefix(i2c_channel);
+                Serial.print(F("  Key pressed: "));
+                printKeycodeName(cur_report->keyboard.keycode[i]);
+                Serial.println();
+            }
+        }
+    }
+
+    // Check for key releases
+    for (uint8_t i = 0; i < 6; i++)
+    {
+        if (prev_report->keyboard.keycode[i] != 0)
+        {
+            bool foundInCurrent = false;
+            for (uint8_t j = 0; j < 6; j++)
+            {
+                if (prev_report->keyboard.keycode[i] == cur_report->keyboard.keycode[j])
+                {
+                    foundInCurrent = true;
+                    break;
+                }
+            }
+            if (!foundInCurrent)
+            {
+                printTouchpadPrefix(i2c_channel);
+                Serial.print(F("  Key released: "));
+                printKeycodeName(prev_report->keyboard.keycode[i]);
+                Serial.println();
+            }
+        }
+    }
+}
+
+/** Returns the button information in the passed in report.
+    returns 0 if NULL or report is a keyboard report that does not
+    have button data. */
+uint8_t getButtonsFromReport(HID_report_t* report)
+{
+  if(report == NULL)
+  {
+    return 0;
+  }
+  switch(report->reportID)
+  {
+    case MOUSE_REPORT_ID:
+      return report->mouse.buttons;
+    case PTP_REPORT_ID:
+      return report->ptp.buttons;
+    default:
+      return 0;
+  }
+}
+
+/** Determines and prints if a button event (press or release) occurred between cur_report and prev_report.
+    Demonstrates use of the API_C3_isButtonPressed function. */
+void printButtonEvents(uint8_t i2c_channel, HID_report_t* cur_report, HID_report_t* prev_report)
+{
+    uint8_t currentButtons = getButtonsFromReport(cur_report);
+    uint8_t prevButtons = getButtonsFromReport(prev_report);
+
+    // XOR of the button fields shows what changed
+    uint8_t changed_buttons = currentButtons ^ prevButtons;
+    uint8_t mask = 1;
+    for(uint8_t i = 1; i < 9; i++)
+    {
+        if(changed_buttons & mask)
+        {
+            printTouchpadPrefix(i2c_channel);
+            Serial.print(F("Button "));
+            Serial.print(i);
+            if (API_C3_isButtonPressed(cur_report, mask))
+            {
+                Serial.println(F(" Pressed"));
+            }
+            else
+            {
+                Serial.println(F(" Released"));
+            }
+        }
+
+        mask <<= 1;
+    }
+}
+
+/** Initializes the reports used for keeping track of one touchpad's state.
+    Each report will represent the most recent past report of
+    its type. */
+void initialize_saved_reports(uint8_t i2c_channel)
+{
+  prevMouseReport_g[i2c_channel].reportID = MOUSE_REPORT_ID;
+  prevMouseReport_g[i2c_channel].mouse.buttons = 0x0;
+
+  prevPtpReport_g[i2c_channel].reportID = PTP_REPORT_ID;
+  prevPtpReport_g[i2c_channel].ptp.buttons = 0x0;
+}
+

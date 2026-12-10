@@ -55,6 +55,7 @@ f	-	Enable Feed (default)
 F	-	Disable Feed
 s	-	Print System Info
 g	-	Print HID Descriptor
+G	-	Print Report Descriptor
 b	-	Enable Adaptive Touch
 B	-	Disable Adaptive Touch
 c	-	Force Compensation
@@ -78,6 +79,12 @@ X	-	Turn off raw HID packet dump
 ```
 
 Commands work with or without a line ending selected in the Serial Monitor.
+
+The serial monitor must assert DTR. A Teensy only treats the serial monitor as connected while
+DTR is on, and at start-up this sketch waits until it is, so with DTR off nothing is printed at
+all. The Arduino IDE Serial Monitor and most terminal programs turn DTR on by default; some leave
+it off, and in some it is a flow control setting (DTR/DSR). If nothing appears, turn on DTR in
+the serial monitor's settings and reconnect.
 
 ### Using one touchpad / porting to your own microcontroller
 

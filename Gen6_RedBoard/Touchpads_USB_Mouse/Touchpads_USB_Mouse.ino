@@ -34,6 +34,7 @@
 #define TOUCHPAD_DIGIT_TIMEOUT_MS   20    // how long to wait for the touchpad number after a command
 #define ALL_TOUCHPADS               0xFF  // command target: every connected touchpad
 #define INVALID_TOUCHPAD            0xFE  // command target: a number that is not 1 or 2
+#define MAX_REPORT_DESC_LENGTH      2048  // largest report descriptor the 'G' command can print
 
 bool dataPrint_mode_g = true;  /** < toggle for printing out data > */
 bool eventPrint_mode_g = true; /** < toggle for printing off events */
@@ -428,6 +429,7 @@ void processSerialCommand(char rxChar)
     case 'F':
     case 's':
     case 'g':
+    case 'G':
     case 'b':
     case 'B':
     case 'c':
@@ -548,6 +550,10 @@ void processTouchpadCommand(char rxChar, uint8_t i2c_channel)
         printHidDescriptor(i2c_channel, &hidDescriptor);
         break;
 
+    case 'G':
+        printReportDescriptor(i2c_channel);
+        break;
+
     case 'S':
         printTouchpadPrefix(i2c_channel);
         Serial.println(F("Saving settings to flash..."));
@@ -627,6 +633,7 @@ void printHelpTable()
   Serial.println(F("F\t-\tDisable Feed"));
   Serial.println(F("s\t-\tPrint System Info"));
   Serial.println(F("g\t-\tPrint HID Descriptor"));
+  Serial.println(F("G\t-\tPrint Report Descriptor"));
   Serial.println(F("b\t-\tEnable Adaptive Touch"));
   Serial.println(F("B\t-\tDisable Adaptive Touch"));
   Serial.println(F("c\t-\tForce Compensation"));
@@ -752,6 +759,40 @@ void printHidDescriptor(uint8_t i2c_channel, HIDDescriptor_t * hd)
   Serial.println(hd->wProductID, HEX);
   Serial.print(F("Version\t\t0x"));
   Serial.println(hd->wVersionID, HEX);
+}
+
+/** Reads one touchpad's report descriptor over I2C and prints it, 16 bytes per line, so it can
+    be pasted into a HID descriptor parser. The report descriptor describes the layout of every
+    report the touchpad sends; HID_Reports.c decodes the reports assuming that layout. */
+void printReportDescriptor(uint8_t i2c_channel)
+{
+  static uint8_t reportDescriptor[MAX_REPORT_DESC_LENGTH];
+  HIDDescriptor_t hidDescriptor;
+  HB_HID_GetHidDescriptor(i2c_channel, 0x0020, &hidDescriptor);
+  uint16_t length = hidDescriptor.wReportDescLength;
+
+  printTouchpadPrefix(i2c_channel);
+  if (length == 0 || length > MAX_REPORT_DESC_LENGTH)
+  {
+    Serial.print(F("Report Descriptor length "));
+    Serial.print(length);
+    Serial.print(F(" is not valid (expected 1 to "));
+    Serial.print(MAX_REPORT_DESC_LENGTH);
+    Serial.println(F(" bytes)"));
+    return;
+  }
+
+  HB_HID_readRegister(i2c_channel, hidDescriptor.wReportDescRegister, reportDescriptor, length);
+  Serial.print(F("Report Descriptor ("));
+  Serial.print(length);
+  Serial.println(F(" bytes)"));
+  for (uint16_t i = 0; i < length; i++)
+  {
+    if (reportDescriptor[i] < 0x10) Serial.print('0');
+    Serial.print(reportDescriptor[i], HEX);
+    Serial.print((i % 16 == 15) ? '\n' : ' ');
+  }
+  Serial.println();
 }
 
 /** Prints the information stored in a HID_report_t struct to serial */
